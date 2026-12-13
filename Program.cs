@@ -63,101 +63,227 @@ static class Retro
     }
 }
 
-class LcdPanel : Panel
-{
-    public Bitmap? Frame;
-    public LcdPanel() { DoubleBuffered = true; BackColor = Color.FromArgb(0x0f, 0x38, 0x0f); }
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        if (Frame == null) return;
-        var g = e.Graphics;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
-        float s = Math.Min(Width / 160f, Height / 144f);
-        float w = 160 * s, h = 144 * s;
-        g.DrawImage(Frame, (Width - w) / 2, (Height - h) / 2, w, h);
-    }
-}
-
 class MainForm : Form
 {
-    record Win(IntPtr H, string Title) { public override string ToString() => Title; }
+    // retro handheld front, all in mm. Body 90x148, lens 75.0x57.2 r2.55, LCD window 47.6x43.8 are measured
+    // (flatbed scan, +-0.5 mm); everything else (offsets, buttons, speaker, colors) is eyeballed from photos.
+    const float BodyW = 90, BodyH = 148;
+    static readonly RectangleF Lens = new(7.5f, 8f, 75f, 57.2f);
+    static readonly RectangleF Lcd = new(Lens.X + 15f, Lens.Y + 6f, 47.6f, 43.8f);
+    static readonly Color Case = Color.FromArgb(0xc6, 0xc3, 0xbb), Bezel = Color.FromArgb(0x55, 0x56, 0x5f),
+        Navy = Color.FromArgb(0x2b, 0x2e, 0x7a), Magenta = Color.FromArgb(0x9c, 0x1f, 0x56),
+        Dark = Color.FromArgb(0x2e, 0x2e, 0x34), Groove = Color.FromArgb(0x9a, 0x97, 0x90);
+
+    record Win(IntPtr H, string Title);
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32")] static extern bool ReleaseCapture();
+    [DllImport("user32")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
-    readonly LcdPanel lcd = new() { Dock = DockStyle.Fill };
-    readonly ComboBox wins = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
     readonly System.Windows.Forms.Timer timer = new() { Interval = 40 };
+    readonly ContextMenuStrip menu = new();
+    readonly ToolStripMenuItem winMenu = new("Capture window");
     OpenCvSharp.VideoCapture? cap;
     IntPtr hwnd;
+    Bitmap? frame, body;
+    float sc;
+
+    RectangleF LcdPx => new(Lcd.X * sc, Lcd.Y * sc, Lcd.Width * sc, Lcd.Height * sc);
 
     public MainForm(string? file)
     {
-        Text = "GBRetroView"; ClientSize = new Size(640, 576 + 40);
-        var open = new Button { Text = "Open video…", AutoSize = true };
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(4) };
-        bar.Controls.AddRange(new Control[] { open, new Label { Text = "or window:", AutoSize = true, Padding = new Padding(8, 6, 0, 0) }, wins });
-        Controls.Add(lcd); Controls.Add(bar);
+        Text = "GBRetroView"; FormBorderStyle = FormBorderStyle.None; DoubleBuffered = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        SetScale(Math.Min(5f, Screen.PrimaryScreen!.WorkingArea.Height * .9f / BodyH));
 
-        open.Click += (_, _) =>
+        menu.Items.Add("Open video…", null, (_, _) =>
         {
             using var dlg = new OpenFileDialog { Filter = "Video|*.mp4;*.avi;*.mkv;*.mov;*.wmv;*.webm|All|*.*" };
             if (dlg.ShowDialog() == DialogResult.OK) OpenVideo(dlg.FileName);
-        };
-        wins.DropDown += (_, _) =>
+        });
+        menu.Items.Add(winMenu);
+        menu.Items.Add("Quit", null, (_, _) => Close());
+        ContextMenuStrip = menu;
+        winMenu.DropDownOpening += (_, _) =>
         {
-            wins.Items.Clear();
+            winMenu.DropDownItems.Clear();
             foreach (var p in Process.GetProcesses())
                 if (p.MainWindowHandle != 0 && p.MainWindowTitle != "" && p.Id != Environment.ProcessId)
-                    wins.Items.Add(new Win(p.MainWindowHandle, p.MainWindowTitle));
+                {
+                    var h = p.MainWindowHandle;
+                    winMenu.DropDownItems.Add(p.MainWindowTitle, null, (_, _) => { Stop(); hwnd = h; timer.Interval = 40; });
+                }
         };
-        wins.SelectionChangeCommitted += (_, _) =>
-        {
-            if (wins.SelectedItem is not Win w) return;
-            Stop(); hwnd = w.H; timer.Interval = 40;
-        };
+
         if (file != null) OpenVideo(file);
         timer.Tick += (_, _) => Tick();
         timer.Start();
         FormClosed += (_, _) => Stop();
     }
 
+    // Drag anywhere to move, wheel to resize.
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        ReleaseCapture(); SendMessage(Handle, 0xA1, 2, 0); // WM_NCLBUTTONDOWN, HTCAPTION
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        SetScale(Math.Clamp(sc * (e.Delta > 0 ? 1.1f : 1 / 1.1f), 2f, 8f));
+    }
+
+    void SetScale(float s)
+    {
+        sc = s;
+        ClientSize = new Size((int)(BodyW * s), (int)(BodyH * s));
+        body?.Dispose(); body = new Bitmap(ClientSize.Width, ClientSize.Height);
+        using (var g = Graphics.FromImage(body)) DrawBody(g);
+        using var path = BodyPath();
+        Region = new Region(path);
+        Invalidate();
+    }
+
+    GraphicsPath BodyPath()
+    {
+        float r = 3 * sc, big = 18 * sc, w = BodyW * sc, h = BodyH * sc;
+        var p = new GraphicsPath();
+        p.AddArc(0, 0, 2 * r, 2 * r, 180, 90);
+        p.AddArc(w - 2 * r, 0, 2 * r, 2 * r, 270, 90);
+        p.AddArc(w - 2 * big, h - 2 * big, 2 * big, 2 * big, 0, 90);
+        p.AddArc(0, h - 2 * r, 2 * r, 2 * r, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+    {
+        var p = new GraphicsPath();
+        p.AddArc(x, y, 2 * r, 2 * r, 180, 90); p.AddArc(x + w - 2 * r, y, 2 * r, 2 * r, 270, 90);
+        p.AddArc(x + w - 2 * r, y + h - 2 * r, 2 * r, 2 * r, 0, 90); p.AddArc(x, y + h - 2 * r, 2 * r, 2 * r, 90, 90);
+        p.CloseFigure(); return p;
+    }
+
+    // Everything below is in mm * sc.
+    void Rot(Graphics g, float cx, float cy, float deg) { g.TranslateTransform(cx * sc, cy * sc); g.RotateTransform(deg); }
+
+    void Print(Graphics g, string t, float cx, float cy, float em, Color c, FontStyle st, float deg = 0)
+    {
+        using var f = new Font("Arial", em * sc, st, GraphicsUnit.Pixel);
+        using var b = new SolidBrush(c);
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        Rot(g, cx, cy, deg); g.DrawString(t, f, b, 0, 0, sf); g.ResetTransform();
+    }
+
+    void Pill(Graphics g, float cx, float cy, float w, float h, float deg, Color c)
+    {
+        using var b = new SolidBrush(c);
+        using var p = RoundRect(-w / 2 * sc, -h / 2 * sc, w * sc, h * sc, h / 2 * sc);
+        Rot(g, cx, cy, deg); g.FillPath(b, p); g.ResetTransform();
+    }
+
+    void DrawBody(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+        using (var p = BodyPath()) { g.FillPath(new SolidBrush(Case), p); g.DrawPath(new Pen(Color.FromArgb(0xa5, 0xa2, 0x9a), sc * .4f), p); }
+        using (var p = RoundRect(Lens.X * sc, Lens.Y * sc, Lens.Width * sc, Lens.Height * sc, 2.55f * sc)) g.FillPath(new SolidBrush(Bezel), p);
+
+        // Bezel print: heading flanked by rules, battery LED (2.26 mm, 8.3 mm left of / 14.7 mm below the LCD corner).
+        var lightGrey = Color.FromArgb(0xb4, 0xb5, 0xc2);
+        Print(g, "DOT MATRIX WITH STEREO SOUND", Lens.X + Lens.Width / 2, Lens.Y + 3f, 1.9f, lightGrey, FontStyle.Regular);
+        using (var pen = new Pen(Color.FromArgb(0x8a, 0x2f, 0x5a), sc * .35f))
+        {
+            float y = (Lens.Y + 3f) * sc;
+            g.DrawLine(pen, (Lens.X + 3) * sc, y, (Lens.X + 9.5f) * sc, y);
+            g.DrawLine(pen, (Lens.Right - 9.5f) * sc, y, (Lens.Right - 3) * sc, y);
+        }
+        float lx = Lcd.X - 8.3f - 2.26f / 2, ly = Lcd.Y + 14.7f + 2.26f / 2;
+        g.FillEllipse(new SolidBrush(Color.FromArgb(0xe0, 0x2a, 0x2a)), (lx - 1.13f) * sc, (ly - 1.13f) * sc, 2.26f * sc, 2.26f * sc);
+        Print(g, "BATTERY", lx, ly + 4.5f, 1.5f, lightGrey, FontStyle.Regular);
+        g.FillRectangle(new SolidBrush(Color.FromArgb(0x8d, 0x9b, 0x6e)), LcdPx);
+
+        Print(g, "Intendo", 22f, 73.5f, 5.2f, Navy, FontStyle.Bold);
+        Print(g, "PLAY MAN", 58f, 73.5f, 6.2f, Navy, FontStyle.Bold | FontStyle.Italic);
+
+        // D-pad: recess ring + cross.
+        float dx = 23.5f, dy = 100f;
+        g.FillEllipse(new SolidBrush(Groove), (dx - 14.5f) * sc, (dy - 14.5f) * sc, 29 * sc, 29 * sc);
+        g.FillEllipse(new SolidBrush(Case), (dx - 13.2f) * sc, (dy - 13.2f) * sc, 26.4f * sc, 26.4f * sc);
+        using (var b = new SolidBrush(Dark)) { g.FillRectangle(b, (dx - 4.2f) * sc, (dy - 12) * sc, 8.4f * sc, 24 * sc); g.FillRectangle(b, (dx - 12) * sc, (dy - 4.2f) * sc, 24 * sc, 8.4f * sc); }
+
+        // A/B: diagonal recess + magenta buttons.
+        Pill(g, 64, 105, 34, 15.5f, -26.6f, Groove);
+        Pill(g, 64, 105, 33, 14.2f, -26.6f, Case);
+        foreach (var (x, y, l) in new[] { (57f, 108.5f, "B"), (71f, 101.5f, "A") })
+        {
+            g.FillEllipse(new SolidBrush(Magenta), (x - 5.2f) * sc, (y - 5.2f) * sc, 10.4f * sc, 10.4f * sc);
+            Print(g, l, x + 2f, y + 9.5f, 3.4f, Navy, FontStyle.Bold);
+        }
+
+        // SELECT / START.
+        foreach (var (x, y, l) in new[] { (36f, 129.5f, "SELECT"), (50f, 123.5f, "START") })
+        {
+            Pill(g, x, y, 11.5f, 3.6f, -25, Dark);
+            Print(g, l, x - 1.5f, y + 4.8f, 2.1f, Navy, FontStyle.Bold, -25);
+        }
+
+        // Speaker: six slanted grooves.
+        for (int i = 0; i < 6; i++)
+        {
+            float o = (i - 2.5f) * 2.5f;
+            using var pen = new Pen(Groove, 1.3f * sc) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            Rot(g, 74.5f, 136.5f, -55); g.DrawLine(pen, -6f * sc, o * sc, 6f * sc, o * sc); g.ResetTransform();
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.DrawImage(body!, 0, 0);
+        if (frame == null) return;
+        var g = e.Graphics;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.DrawImage(frame, LcdPx);
+    }
+
     void OpenVideo(string path)
     {
         var c = new OpenCvSharp.VideoCapture(path);
         if (!c.IsOpened()) { c.Dispose(); MessageBox.Show("Cannot open video."); return; }
-        Stop(); cap = c; wins.SelectedIndex = -1;
+        Stop(); cap = c;
         double fps = c.Fps; timer.Interval = fps > 1 ? (int)(1000 / fps) : 40;
     }
 
     void Stop() { cap?.Dispose(); cap = null; hwnd = 0; }
 
+    void ShowFrame(Bitmap src)
+    {
+        frame?.Dispose(); frame = Retro.Filter(src);
+        Invalidate(Rectangle.Ceiling(LcdPx));
+    }
+
     void Tick()
     {
-        Bitmap? src = null;
         if (cap != null)
         {
             using var m = new OpenCvSharp.Mat();
             if (!cap.Read(m) || m.Empty()) { cap.PosFrames = 0; return; } // loop
             using var bgra = new OpenCvSharp.Mat(); // 4 channels keeps stride a multiple of 4, which GDI+ requires
             OpenCvSharp.Cv2.CvtColor(m, bgra, OpenCvSharp.ColorConversionCodes.BGR2BGRA);
-            src = new Bitmap(bgra.Width, bgra.Height, (int)bgra.Step(), PixelFormat.Format32bppArgb, bgra.Data);
-            using (src) { lcd.Frame?.Dispose(); lcd.Frame = Retro.Filter(src); }
-            lcd.Invalidate();
-            return;
+            using var src = new Bitmap(bgra.Width, bgra.Height, (int)bgra.Step(), PixelFormat.Format32bppArgb, bgra.Data);
+            ShowFrame(src);
         }
         else if (hwnd != 0 && GetWindowRect(hwnd, out var r) && r.R > r.L && r.B > r.T)
         {
-            src = new Bitmap(r.R - r.L, r.B - r.T);
-            using var g = Graphics.FromImage(src);
-            var dc = g.GetHdc();
-            PrintWindow(hwnd, dc, 2); // 2 = PW_RENDERFULLCONTENT
-            g.ReleaseHdc(dc);
+            using var src = new Bitmap(r.R - r.L, r.B - r.T);
+            using (var g = Graphics.FromImage(src))
+            {
+                var dc = g.GetHdc();
+                PrintWindow(hwnd, dc, 2); // 2 = PW_RENDERFULLCONTENT
+                g.ReleaseHdc(dc);
+            }
+            ShowFrame(src);
         }
-        if (src == null) return;
-        using (src) { lcd.Frame?.Dispose(); lcd.Frame = Retro.Filter(src); }
-        lcd.Invalidate();
     }
 }
