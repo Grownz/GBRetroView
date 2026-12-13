@@ -79,18 +79,21 @@ class MainForm : Form
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
-    [DllImport("user32")] static extern bool ReleaseCapture();
-    [DllImport("user32")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
     readonly System.Windows.Forms.Timer timer = new() { Interval = 40 };
     readonly ContextMenuStrip menu = new();
     readonly ToolStripMenuItem winMenu = new("Capture window");
     OpenCvSharp.VideoCapture? cap;
     IntPtr hwnd;
-    Bitmap? frame, body;
-    float sc;
+    Bitmap? frame, body, fadeBmp;
+    float sc, alpha = 1; // alpha: how much of the case is visible during the dissolve
+    bool bare;           // true = only the video frame is left
+    int fadeDir;         // -1 case dissolving out, +1 dissolving back in, 0 idle
+    Point savedLoc;
+    readonly System.Windows.Forms.Timer fade = new() { Interval = 25 };
+    static readonly Color Key = Color.FromArgb(1, 254, 1); // transparent while dissolving
 
-    RectangleF LcdPx => new(Lcd.X * sc, Lcd.Y * sc, Lcd.Width * sc, Lcd.Height * sc);
+    RectangleF LcdPx => bare ? (RectangleF)ClientRectangle : new RectangleF(Lcd.X * sc, Lcd.Y * sc, Lcd.Width * sc, Lcd.Height * sc);
 
     public MainForm(string? file)
     {
@@ -118,21 +121,98 @@ class MainForm : Form
         };
 
         if (file != null) OpenVideo(file);
+        fade.Tick += (_, _) => FadeStep();
         timer.Tick += (_, _) => Tick();
         timer.Start();
         FormClosed += (_, _) => Stop();
     }
 
-    // Drag anywhere to move, wheel to resize.
-    protected override void OnMouseDown(MouseEventArgs e)
+    // Drag anywhere to move, wheel to resize, double-click the display to toggle video-only.
+    Point dragFrom;
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) dragFrom = e.Location; }
+    protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (e.Button != MouseButtons.Left) return;
-        ReleaseCapture(); SendMessage(Handle, 0xA1, 2, 0); // WM_NCLBUTTONDOWN, HTCAPTION
+        if (e.Button == MouseButtons.Left) Location += new Size(e.Location.X - dragFrom.X, e.Location.Y - dragFrom.Y);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
-        SetScale(Math.Clamp(sc * (e.Delta > 0 ? 1.1f : 1 / 1.1f), 2f, 8f));
+        if (fadeDir != 0) return;
+        float f = e.Delta > 0 ? 1.1f : 1 / 1.1f;
+        if (bare) ClientSize = new Size(Math.Max(80, (int)(Width * f)), Math.Max(72, (int)(Height * f)));
+        else SetScale(Math.Clamp(sc * f, 2f, 8f));
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        if (fadeDir != 0) return;
+        if (bare)
+        {
+            bare = false; SetScale(sc); Location = savedLoc; // back to the remembered case size and position
+            StartFade(+1, 0);
+        }
+        else if (LcdPx.Contains(e.Location))
+        {
+            savedLoc = Location;
+            StartFade(-1, 1);
+        }
+    }
+
+    void StartFade(int dir, float from)
+    {
+        alpha = from; fadeDir = dir;
+        Region = null; BackColor = Key; TransparencyKey = Key;
+        fade.Start(); FadeStep();
+    }
+
+    void FadeStep()
+    {
+        alpha = Math.Clamp(alpha + fadeDir / 10f, 0, 1);
+        fadeBmp?.Dispose(); fadeBmp = Dissolve(body!, alpha);
+        Invalidate();
+        if (alpha > 0 && alpha < 1) return;
+        fade.Stop(); fadeBmp?.Dispose(); fadeBmp = null;
+        if (fadeDir < 0) // case gone: shrink the window to the display
+        {
+            var r = Rectangle.Round(LcdPx); r.Offset(Location);
+            bare = true; TransparencyKey = Color.Empty; BackColor = Color.Black; Bounds = r;
+        }
+        else
+        {
+            TransparencyKey = Color.Empty; BackColor = SystemColors.Control;
+            using var path = BodyPath(); Region = new Region(path);
+        }
+        fadeDir = 0; Invalidate();
+    }
+
+    // Screen-door dissolve: ordered-dither mask so pixels are either fully there or fully transparent.
+    static readonly int[,] Bayer4 = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    static Bitmap Dissolve(Bitmap src, float a)
+    {
+        var o = (Bitmap)src.Clone();
+        var d = o.LockBits(new Rectangle(0, 0, o.Width, o.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        var px = new int[o.Width * o.Height];
+        Marshal.Copy(d.Scan0, px, 0, px.Length);
+        for (int i = 0; i < px.Length; i++)
+            if ((Bayer4[(i / o.Width) & 3, (i % o.Width) & 3] + .5f) / 16 >= a) px[i] = 0;
+        Marshal.Copy(px, 0, d.Scan0, px.Length);
+        o.UnlockBits(d);
+        return o;
+    }
+
+    // In video-only mode the edges resize the window.
+    protected override void WndProc(ref Message m)
+    {
+        if (bare && m.Msg == 0x84) // WM_NCHITTEST
+        {
+            int l = (int)(long)m.LParam;
+            var p = PointToClient(new Point((short)(l & 0xFFFF), (short)(l >> 16)));
+            const int g = 8;
+            int cx = p.X < g ? 0 : p.X >= Width - g ? 2 : 1, cy = p.Y < g ? 0 : p.Y >= Height - g ? 2 : 1;
+            int[,] map = { { 13, 12, 14 }, { 10, 1, 11 }, { 16, 15, 17 } };
+            m.Result = map[cy, cx]; return;
+        }
+        base.WndProc(ref m);
     }
 
     void SetScale(float s)
@@ -240,9 +320,10 @@ class MainForm : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.DrawImage(body!, 0, 0);
-        if (frame == null) return;
         var g = e.Graphics;
+        if (!bare) g.DrawImage(fadeDir != 0 ? fadeBmp! : body!, 0, 0);
+        if (bare || fadeDir != 0) g.FillRectangle(new SolidBrush(Color.FromArgb(0x8d, 0x9b, 0x6e)), LcdPx);
+        if (frame == null) return;
         g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
         g.DrawImage(frame, LcdPx);
     }
