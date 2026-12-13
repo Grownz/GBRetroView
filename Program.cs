@@ -36,20 +36,20 @@ static class Retro
     public static int Shade(float luma, int x, int y) =>
         Math.Clamp((int)MathF.Round(luma * 3 + (Bayer[y & 3, x & 3] + .5f) / 16 - .5f), 0, 3);
 
-    // Fit src into 160x144 (black bars), then 4-shade ordered dither.
-    public static Bitmap Filter(Bitmap src)
+    // Fit src into 160xh (black bars), then 4-shade ordered dither.
+    public static Bitmap Filter(Bitmap src, int h = 144)
     {
-        var o = new Bitmap(160, 144, PixelFormat.Format32bppArgb);
+        var o = new Bitmap(160, h, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(o))
         {
             g.Clear(Color.Black);
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            float s = Math.Min(160f / src.Width, 144f / src.Height);
-            float w = src.Width * s, h = src.Height * s;
-            g.DrawImage(src, (160 - w) / 2, (144 - h) / 2, w, h);
+            float s = Math.Min(160f / src.Width, h / (float)src.Height);
+            float w = src.Width * s, sh = src.Height * s;
+            g.DrawImage(src, (160 - w) / 2, (h - sh) / 2, w, sh);
         }
-        var d = o.LockBits(new Rectangle(0, 0, 160, 144), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-        var px = new int[160 * 144];
+        var d = o.LockBits(new Rectangle(0, 0, 160, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+        var px = new int[160 * h];
         Marshal.Copy(d.Scan0, px, 0, px.Length);
         for (int i = 0; i < px.Length; i++)
         {
@@ -86,7 +86,8 @@ class MainForm : Form
     OpenCvSharp.VideoCapture? cap;
     IntPtr hwnd;
     Bitmap? frame, body, fadeBmp;
-    float sc, alpha = 1; // alpha: how much of the case is visible during the dissolve
+    float sc, alpha = 1;  // alpha: how much of the case is visible during the dissolve
+    float aspect = Lcd.Width / Lcd.Height; // width/height of the latest video or window frame
     bool bare;           // true = only the video frame is left
     int fadeDir;         // -1 case dissolving out, +1 dissolving back in, 0 idle
     Point savedLoc;
@@ -139,7 +140,7 @@ class MainForm : Form
     {
         if (fadeDir != 0) return;
         float f = e.Delta > 0 ? 1.1f : 1 / 1.1f;
-        if (bare) ClientSize = new Size(Math.Max(80, (int)(Width * f)), Math.Max(72, (int)(Height * f)));
+        if (bare) FitWidth(Math.Max(80, (int)(Width * f)));
         else SetScale(Math.Clamp(sc * f, 2f, 8f));
     }
 
@@ -175,7 +176,7 @@ class MainForm : Form
         if (fadeDir < 0) // case gone: shrink the window to the display
         {
             var r = Rectangle.Round(LcdPx); r.Offset(Location);
-            bare = true; TransparencyKey = Color.Empty; BackColor = Color.Black; Bounds = r;
+            bare = true; TransparencyKey = Color.Empty; BackColor = Color.Black; Bounds = r; FitWidth(r.Width);
         }
         else
         {
@@ -200,6 +201,8 @@ class MainForm : Form
         return o;
     }
 
+    void FitWidth(int w) => ClientSize = new Size(w, Math.Max(1, (int)(w / aspect)));
+
     // In video-only mode the edges resize the window.
     protected override void WndProc(ref Message m)
     {
@@ -211,6 +214,19 @@ class MainForm : Form
             int cx = p.X < g ? 0 : p.X >= Width - g ? 2 : 1, cy = p.Y < g ? 0 : p.Y >= Height - g ? 2 : 1;
             int[,] map = { { 13, 12, 14 }, { 10, 1, 11 }, { 16, 15, 17 } };
             m.Result = map[cy, cx]; return;
+        }
+        if (bare && m.Msg == 0x214) // WM_SIZING: keep the video's aspect ratio (borderless, so window rect = client rect)
+        {
+            var r = Marshal.PtrToStructure<RECT>(m.LParam);
+            int edge = (int)m.WParam, w = r.R - r.L, h = r.B - r.T;
+            if (edge is 3 or 6) { r.R = r.L + (int)(h * aspect); }          // top/bottom: height drives width
+            else
+            {
+                int nh = Math.Max(1, (int)(w / aspect));                    // else width drives height
+                if (edge is 3 or 4 or 5) r.T = r.B - nh; else r.B = r.T + nh;
+            }
+            Marshal.StructureToPtr(r, m.LParam, false);
+            m.Result = 1; return;
         }
         base.WndProc(ref m);
     }
@@ -340,7 +356,9 @@ class MainForm : Form
 
     void ShowFrame(Bitmap src)
     {
-        frame?.Dispose(); frame = Retro.Filter(src);
+        float a = (float)src.Width / src.Height;
+        if (Math.Abs(a - aspect) > .01f) { aspect = a; if (bare && fadeDir == 0) FitWidth(Width); }
+        frame?.Dispose(); frame = bare ? Retro.Filter(src, Math.Max(1, (int)Math.Round(160 / aspect))) : Retro.Filter(src);
         Invalidate(Rectangle.Ceiling(LcdPx));
     }
 
