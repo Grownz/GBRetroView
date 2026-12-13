@@ -99,6 +99,33 @@ class MainForm : Form
     int fadeDir;         // -1 case dissolving out, +1 dissolving back in, 0 idle
     Point savedLoc;
     bool ledOn, dragged;
+    Bitmap? gridBmp;
+    (int, int, int, int) gridKey;
+
+    // LCD pixel grid: dark lines between the fw x fh frame pixels, anti-aliased by coverage so it stays even at ~1.5 px per cell.
+    static Bitmap MakeGrid(int w, int h, int fw, int fh)
+    {
+        static float[] Cover(int n, int cells)
+        {
+            float cell = (float)n / cells, half = cell * .09f;
+            var a = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float mid = i + .5f; int k = (int)Math.Round(mid / cell);
+                a[i] = k < 1 || k >= cells ? 0 : Math.Clamp(half + .5f - Math.Abs(mid - k * cell), 0, 1);
+            }
+            return a;
+        }
+        float[] cx = Cover(w, fw), cy = Cover(h, fh);
+        var px = new int[w * h];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+            px[y * w + x] = ((int)(90 * (cx[x] + cy[y] - cx[x] * cy[y])) << 24) | 0x0f380f;
+        var b = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        Marshal.Copy(px, 0, d.Scan0, px.Length);
+        b.UnlockBits(d);
+        return b;
+    }
     readonly System.Windows.Forms.Timer fade = new() { Interval = 25 };
     static readonly Color Key = Color.FromArgb(1, 254, 1); // transparent while dissolving
 
@@ -379,6 +406,11 @@ class MainForm : Form
         if (frame == null) return;
         g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
         g.DrawImage(frame, LcdPx);
+
+        var r = LcdPx;
+        var key = (Math.Max(1, (int)Math.Round(r.Width)), Math.Max(1, (int)Math.Round(r.Height)), frame.Width, frame.Height);
+        if (key != gridKey) { gridBmp?.Dispose(); gridBmp = MakeGrid(key.Item1, key.Item2, key.Item3, key.Item4); gridKey = key; }
+        g.DrawImage(gridBmp!, r);
     }
 
     void OpenVideo(string path)
