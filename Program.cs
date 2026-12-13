@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using NAudio.Wave;
 
 static class Program
 {
@@ -24,6 +25,10 @@ static class Program
         if (o.Width != 160 || o.Height != 144) throw new Exception("size");
         using var wide = Retro.Filter(src, 90);
         if (wide.Height != 90) throw new Exception("video-only height");
+        var tone = new NAudio.Wave.SampleProviders.SignalGenerator(44100, 1) { Frequency = 440, Gain = .5 };
+        var gb = new GbAudio(tone); var buf = new float[44100]; gb.Read(buf, 0, buf.Length);
+        float peak = buf.Max(MathF.Abs);
+        if (float.IsNaN(peak) || peak < .1f || peak > 1.2f) throw new Exception("audio peak " + peak);
         Console.WriteLine("ok");
     }
 }
@@ -76,7 +81,10 @@ class MainForm : Form
     // LED: 2.26 mm, 8.3 mm left of / 14.7 mm below the LCD corner (measured). Power slider: on the real retro it sits in the top
     // edge, left of center; its size and exact spot here are eyeballed.
     static readonly float LedX = Lcd.X - 8.3f - 1.13f, LedY = Lcd.Y + 14.7f + 1.13f;
-    static readonly RectangleF Switch = new(14f, 0.6f, 11f, 2.8f);
+    static readonly RectangleF Switch = new(65f, 0.6f, 11f, 2.8f);
+    // Volume wheel on the right edge (contrast is on the left). 15.6 mm dia. comes from replacement-part listings; how far it
+    // sticks out and where along the edge are eyeballed.
+    const float WheelD = 15.6f, WheelOut = 1.6f, WheelY = 42f;
     static readonly Color LcdOff = Color.FromArgb(0x8d, 0x9b, 0x6e);
     static readonly Color Case = Color.FromArgb(0xc6, 0xc3, 0xbb), Bezel = Color.FromArgb(0x55, 0x56, 0x5f),
         Navy = Color.FromArgb(0x2b, 0x2e, 0x7a), Magenta = Color.FromArgb(0x9c, 0x1f, 0x56),
@@ -94,11 +102,17 @@ class MainForm : Form
     IntPtr hwnd;
     Bitmap? frame, body, fadeBmp;
     float sc, alpha = 1;  // alpha: how much of the case is visible during the dissolve
+    const double GbAudioBytesPerSec = 44100 * 4; // GbAudio output: mono float
     float aspect = Lcd.Width / Lcd.Height; // width/height of the latest video or window frame
     bool bare;           // true = only the video frame is left
     int fadeDir;         // -1 case dissolving out, +1 dissolving back in, 0 idle
     Point savedLoc;
     bool ledOn, dragged;
+    WaveOutEvent? wout;
+    WindowAudio? winAudio;
+    MediaFoundationReader? reader;
+    string? videoPath;
+    double fps = 25;
     Bitmap? gridBmp;
     (int, int, int, int) gridKey;
 
@@ -150,9 +164,9 @@ class MainForm : Form
             winMenu.DropDownItems.Clear();
             foreach (var p in Process.GetProcesses())
             {
-                var h = p.MainWindowHandle; var t = p.MainWindowTitle;
-                if (h != 0 && t != "" && p.Id != Environment.ProcessId)
-                    winMenu.DropDownItems.Add(t, null, (_, _) => { Stop(); hwnd = h; timer.Interval = 40; });
+                var h = p.MainWindowHandle; var t = p.MainWindowTitle; int pid = p.Id;
+                if (h != 0 && t != "" && pid != Environment.ProcessId)
+                    winMenu.DropDownItems.Add(t, null, (_, _) => { Stop(); hwnd = h; timer.Interval = 40; StartWindowAudio(pid); });
                 p.Dispose();
             }
         };
@@ -166,15 +180,21 @@ class MainForm : Form
 
     // Drag anywhere to move, wheel to resize, double-click the display to toggle video-only.
     Point dragFrom;
-    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { dragFrom = e.Location; dragged = false; } }
+    bool wheelDrag;
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { dragFrom = e.Location; dragged = false; wheelDrag = OnWheel(e.Location); } }
+    protected override void OnMouseUp(MouseEventArgs e) { wheelDrag = false; }
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left)
+        if (e.Button == MouseButtons.Left && wheelDrag) // dragging the wheel up/down: 25 mm of travel = full range
+        {
+            SetVolume(GbAudio.Volume - (e.Y - dragFrom.Y) / (25 * sc)); dragFrom = e.Location; dragged = true;
+        }
+        else if (e.Button == MouseButtons.Left)
         {
             var d = new Size(e.Location.X - dragFrom.X, e.Location.Y - dragFrom.Y);
             if (d != Size.Empty) { dragged = true; Location += d; }
         }
-        Cursor = OnSwitch(e.Location) ? Cursors.Hand : Cursors.Default;
+        Cursor = OnSwitch(e.Location) ? Cursors.Hand : OnWheel(e.Location) ? Cursors.SizeNS : Cursors.Default;
     }
 
     bool OnSwitch(Point p) => !bare && fadeDir == 0 && new RectangleF(Switch.X * sc, Switch.Y * sc, Switch.Width * sc, Switch.Height * sc + 2 * sc).Contains(p);
@@ -184,6 +204,7 @@ class MainForm : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         if (fadeDir != 0) return;
+        if (OnWheel(e.Location)) { SetVolume(GbAudio.Volume + Math.Sign(e.Delta) * .05f); return; }
         float f = e.Delta > 0 ? 1.1f : 1 / 1.1f;
         if (bare) FitWidth(Math.Max(80, (int)(Width * f)));
         else SetScale(Math.Clamp(sc * f, 2f, 8f));
@@ -226,7 +247,7 @@ class MainForm : Form
         else
         {
             TransparencyKey = Color.Empty; BackColor = SystemColors.Control;
-            using var path = BodyPath(); Region = new Region(path);
+            Region = CaseRegion();
         }
         fadeDir = 0; Invalidate();
     }
@@ -279,12 +300,49 @@ class MainForm : Form
     void SetScale(float s)
     {
         sc = s;
-        ClientSize = new Size((int)(BodyW * s), (int)(BodyH * s));
+        ClientSize = new Size((int)((BodyW + WheelOut) * s), (int)(BodyH * s));
         body?.Dispose(); body = new Bitmap(ClientSize.Width, ClientSize.Height);
         using (var g = Graphics.FromImage(body)) DrawBody(g);
-        using var path = BodyPath();
-        Region = new Region(path);
+        Region = CaseRegion();
         Invalidate();
+    }
+
+    // Case outline plus the part of the wheel that sticks out of the right edge.
+    Region CaseRegion()
+    {
+        using var path = BodyPath();
+        var r = new Region(path);
+        using var wheel = new GraphicsPath(); wheel.AddEllipse(WheelRect());
+        using var wr = new Region(wheel);
+        wr.Intersect(new RectangleF(BodyW * sc, 0, (WheelOut + 1) * sc, BodyH * sc));
+        r.Union(wr);
+        return r;
+    }
+
+    RectangleF WheelRect() => new((BodyW + WheelOut - WheelD) * sc, (WheelY - WheelD / 2) * sc, WheelD * sc, WheelD * sc);
+    bool OnWheel(Point p) => !bare && fadeDir == 0 && p.X >= BodyW * sc - 3 && Math.Abs(p.Y - WheelY * sc) <= 5.5f * sc;
+
+    void SetVolume(float v)
+    {
+        GbAudio.Volume = Math.Clamp(v, 0f, 1f);
+        var w = WheelRect(); Invalidate(Rectangle.Ceiling(new RectangleF(w.X + w.Width * .6f, w.Y, w.Width * .4f + 2, w.Height)));
+    }
+
+    void DrawWheel(Graphics g)
+    {
+        var w = WheelRect(); float cx = w.X + w.Width / 2, cy = w.Y + w.Height / 2, R = w.Width / 2;
+        g.SetClip(new RectangleF(BodyW * sc, 0, (WheelOut + 1) * sc, BodyH * sc));
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.FillEllipse(Br(Color.FromArgb(0x3b, 0x3b, 0x42)), w);
+        using var rib = new Pen(Color.FromArgb(0x6a, 0x6b, 0x76), .35f * sc);
+        for (int k = 0; k < 48; k++) // ridges turn with the volume setting
+        {
+            float a = (k * 7.5f + GbAudio.Volume * 270f) * MathF.PI / 180;
+            g.DrawLine(rib, cx + MathF.Cos(a) * (R - 1.6f * sc), cy + MathF.Sin(a) * (R - 1.6f * sc), cx + MathF.Cos(a) * R, cy + MathF.Sin(a) * R);
+        }
+        using var edge = new Pen(Color.FromArgb(0x20, 0x20, 0x25), .3f * sc);
+        g.DrawEllipse(edge, w);
+        g.ResetClip();
     }
 
     GraphicsPath BodyPath()
@@ -402,6 +460,7 @@ class MainForm : Form
             g.FillPath(pg, halo);
             g.FillEllipse(Br(Color.FromArgb(0xff, 0x3a, 0x3a)), cx - 1.13f * sc, cy - 1.13f * sc, 2.26f * sc, 2.26f * sc);
         }
+        if (!bare && fadeDir == 0) DrawWheel(g);
         if (bare || fadeDir != 0) g.FillRectangle(Br(LcdOff), LcdPx);
         if (frame == null) return;
         g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -417,11 +476,40 @@ class MainForm : Form
     {
         var c = new OpenCvSharp.VideoCapture(path);
         if (!c.IsOpened()) { c.Dispose(); MessageBox.Show("Cannot open video."); return; }
-        Stop(); cap = c;
-        double fps = c.Fps; timer.Interval = fps > 1 ? (int)(1000 / fps) : 40;
+        Stop(); cap = c; videoPath = path;
+        fps = c.Fps > 1 ? c.Fps : 25; timer.Interval = (int)(1000 / fps);
+        StartAudio();
     }
 
-    void Stop() { cap?.Dispose(); cap = null; hwnd = 0; }
+    // Video audio through the retro handheld filter. No audio track (or unreadable) = silent, video runs on its own clock.
+    void StartAudio()
+    {
+        StopAudio();
+        try
+        {
+            reader = new MediaFoundationReader(videoPath!);
+            wout = new WaveOutEvent();
+            wout.Init(new GbAudio(reader.ToSampleProvider()));
+            wout.Play();
+        }
+        catch (Exception) { StopAudio(); }
+    }
+
+    // Selected window's audio, same retro handheld filter. Silent if process loopback is unavailable.
+    void StartWindowAudio(int pid)
+    {
+        winAudio = WindowAudio.Start(pid);
+        if (winAudio == null) return;
+        wout = new WaveOutEvent { DesiredLatency = 100 };
+        wout.Init(new GbAudio(winAudio.Buffer.ToSampleProvider()));
+        wout.Play();
+    }
+
+    void StopAudio() { wout?.Dispose(); reader?.Dispose(); winAudio?.Dispose(); wout = null; reader = null; winAudio = null; }
+
+    void Loop() { cap!.PosFrames = 0; if (wout != null) StartAudio(); }
+
+    void Stop() { StopAudio(); cap?.Dispose(); cap = null; hwnd = 0; }
 
     void ShowFrame(Bitmap src)
     {
@@ -437,8 +525,15 @@ class MainForm : Form
         if (on != ledOn) { ledOn = on; Invalidate(); }
         if (cap != null)
         {
+            if (wout != null) // the audio clock drives the video: wait when ahead, drop frames when behind
+            {
+                if (wout.PlaybackState == PlaybackState.Stopped) { Loop(); return; }
+                double target = wout.GetPosition() / (GbAudioBytesPerSec) * fps;
+                if (cap.PosFrames > target) return;
+                while (cap.PosFrames < target - 1 && cap.Grab()) { }
+            }
             using var m = new OpenCvSharp.Mat();
-            if (!cap.Read(m) || m.Empty()) { cap.PosFrames = 0; return; } // loop
+            if (!cap.Read(m) || m.Empty()) { Loop(); return; }
             // Pre-shrink with area averaging: far cheaper than GDI+ bicubic on 1080p/4K frames.
             double k = Math.Min(1, Math.Min(320.0 / m.Width, 288.0 / m.Height));
             if (k < 1) OpenCvSharp.Cv2.Resize(m, m, new OpenCvSharp.Size(Math.Max(1, (int)(m.Width * k)), Math.Max(1, (int)(m.Height * k))), 0, 0, OpenCvSharp.InterpolationFlags.Area);
