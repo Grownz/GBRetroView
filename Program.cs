@@ -73,6 +73,10 @@ class MainForm : Form
     static readonly RectangleF Lcd = new(Lens.X + 15f, Lens.Y + 6f, 47.6f, 43.8f);
     static readonly Dictionary<Color, SolidBrush> Brushes = new();
     static SolidBrush Br(Color c) { if (!Brushes.TryGetValue(c, out var b)) Brushes[c] = b = new SolidBrush(c); return b; }
+    // LED: 2.26 mm, 8.3 mm left of / 14.7 mm below the LCD corner (measured). Power slider: on the real retro it sits in the top
+    // edge, left of center; its size and exact spot here are eyeballed.
+    static readonly float LedX = Lcd.X - 8.3f - 1.13f, LedY = Lcd.Y + 14.7f + 1.13f;
+    static readonly RectangleF Switch = new(14f, 0.6f, 11f, 2.8f);
     static readonly Color LcdOff = Color.FromArgb(0x8d, 0x9b, 0x6e);
     static readonly Color Case = Color.FromArgb(0xc6, 0xc3, 0xbb), Bezel = Color.FromArgb(0x55, 0x56, 0x5f),
         Navy = Color.FromArgb(0x2b, 0x2e, 0x7a), Magenta = Color.FromArgb(0x9c, 0x1f, 0x56),
@@ -94,6 +98,7 @@ class MainForm : Form
     bool bare;           // true = only the video frame is left
     int fadeDir;         // -1 case dissolving out, +1 dissolving back in, 0 idle
     Point savedLoc;
+    bool ledOn, dragged;
     readonly System.Windows.Forms.Timer fade = new() { Interval = 25 };
     static readonly Color Key = Color.FromArgb(1, 254, 1); // transparent while dissolving
 
@@ -134,11 +139,20 @@ class MainForm : Form
 
     // Drag anywhere to move, wheel to resize, double-click the display to toggle video-only.
     Point dragFrom;
-    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) dragFrom = e.Location; }
+    protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { dragFrom = e.Location; dragged = false; } }
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left) Location += new Size(e.Location.X - dragFrom.X, e.Location.Y - dragFrom.Y);
+        if (e.Button == MouseButtons.Left)
+        {
+            var d = new Size(e.Location.X - dragFrom.X, e.Location.Y - dragFrom.Y);
+            if (d != Size.Empty) { dragged = true; Location += d; }
+        }
+        Cursor = OnSwitch(e.Location) ? Cursors.Hand : Cursors.Default;
     }
+
+    bool OnSwitch(Point p) => !bare && fadeDir == 0 && new RectangleF(Switch.X * sc, Switch.Y * sc, Switch.Width * sc, Switch.Height * sc + 2 * sc).Contains(p);
+
+    protected override void OnMouseClick(MouseEventArgs e) { if (e.Button == MouseButtons.Left && !dragged && OnSwitch(e.Location)) Close(); } // power off
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
@@ -300,12 +314,22 @@ class MainForm : Form
             g.DrawLine(pen, (Lens.Right - 9.5f) * sc, y, (Lens.Right - 3) * sc, y);
         }
         float lx = Lcd.X - 8.3f - 2.26f / 2, ly = Lcd.Y + 14.7f + 2.26f / 2;
-        g.FillEllipse(Br(Color.FromArgb(0xe0, 0x2a, 0x2a)), (lx - 1.13f) * sc, (ly - 1.13f) * sc, 2.26f * sc, 2.26f * sc);
+        g.FillEllipse(Br(Color.FromArgb(0x6a, 0x1c, 0x1c)), (lx - 1.13f) * sc, (ly - 1.13f) * sc, 2.26f * sc, 2.26f * sc); // unlit; OnPaint adds the glow
         Print(g, "BATTERY", lx, ly + 4.5f, 1.5f, lightGrey, FontStyle.Regular);
         g.FillRectangle(Br(LcdOff), LcdPx);
 
         Print(g, "Intendo", 22f, 73.5f, 5.2f, Navy, FontStyle.Bold);
         Print(g, "PLAY MAN", 58f, 73.5f, 6.2f, Navy, FontStyle.Bold | FontStyle.Italic);
+
+        // Power slider (shown ON, tab at the right end of its slot).
+        using (var slot = RoundRect(Switch.X * sc, Switch.Y * sc, Switch.Width * sc, Switch.Height * sc, 1.2f * sc)) g.FillPath(Br(Dark), slot);
+        using (var tab = RoundRect((Switch.Right - 5.2f) * sc, (Switch.Y + .3f) * sc, 4.8f * sc, (Switch.Height - .6f) * sc, .9f * sc))
+        {
+            g.FillPath(Br(Groove), tab);
+            using var rib = new Pen(Dark, .25f * sc);
+            for (int i = 0; i < 4; i++) { float x = (Switch.Right - 4.3f + i * 1.1f) * sc; g.DrawLine(rib, x, (Switch.Y + .9f) * sc, x, (Switch.Bottom - .9f) * sc); }
+        }
+        Print(g, "OFF      ON", Switch.X + Switch.Width / 2, Switch.Bottom + 1.5f, 1.4f, Navy, FontStyle.Bold);
 
         // D-pad: recess ring + cross.
         float dx = 23.5f, dy = 100f;
@@ -342,6 +366,15 @@ class MainForm : Form
     {
         var g = e.Graphics;
         if (!bare) g.DrawImage(fadeDir != 0 ? fadeBmp! : body!, 0, 0);
+        if (ledOn && !bare && fadeDir == 0) // power LED glow
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float cx = LedX * sc, cy = LedY * sc, R = 4.5f * sc;
+            using var halo = new GraphicsPath(); halo.AddEllipse(cx - R, cy - R, 2 * R, 2 * R);
+            using var pg = new PathGradientBrush(halo) { CenterColor = Color.FromArgb(150, 255, 40, 40), SurroundColors = new[] { Color.FromArgb(0, 255, 40, 40) } };
+            g.FillPath(pg, halo);
+            g.FillEllipse(Br(Color.FromArgb(0xff, 0x3a, 0x3a)), cx - 1.13f * sc, cy - 1.13f * sc, 2.26f * sc, 2.26f * sc);
+        }
         if (bare || fadeDir != 0) g.FillRectangle(Br(LcdOff), LcdPx);
         if (frame == null) return;
         g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -368,6 +401,8 @@ class MainForm : Form
 
     void Tick()
     {
+        bool on = cap != null || hwnd != 0; // LED follows an active display
+        if (on != ledOn) { ledOn = on; Invalidate(); }
         if (cap != null)
         {
             using var m = new OpenCvSharp.Mat();
