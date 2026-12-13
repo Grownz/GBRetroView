@@ -10,7 +10,7 @@ static class Program
     {
         if (args.Contains("--test")) { SelfTest(); return; }
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        Application.Run(new MainForm(args.FirstOrDefault()));
     }
 
     static void SelfTest()
@@ -93,7 +93,7 @@ class MainForm : Form
     OpenCvSharp.VideoCapture? cap;
     IntPtr hwnd;
 
-    public MainForm()
+    public MainForm(string? file)
     {
         Text = "GBRetroView"; ClientSize = new Size(640, 576 + 40);
         var open = new Button { Text = "Open video…", AutoSize = true };
@@ -104,11 +104,7 @@ class MainForm : Form
         open.Click += (_, _) =>
         {
             using var dlg = new OpenFileDialog { Filter = "Video|*.mp4;*.avi;*.mkv;*.mov;*.wmv;*.webm|All|*.*" };
-            if (dlg.ShowDialog() != DialogResult.OK) return;
-            var c = new OpenCvSharp.VideoCapture(dlg.FileName);
-            if (!c.IsOpened()) { c.Dispose(); MessageBox.Show("Cannot open video."); return; }
-            Stop(); cap = c; wins.SelectedIndex = -1;
-            double fps = c.Fps; timer.Interval = fps > 1 ? (int)(1000 / fps) : 40;
+            if (dlg.ShowDialog() == DialogResult.OK) OpenVideo(dlg.FileName);
         };
         wins.DropDown += (_, _) =>
         {
@@ -122,9 +118,18 @@ class MainForm : Form
             if (wins.SelectedItem is not Win w) return;
             Stop(); hwnd = w.H; timer.Interval = 40;
         };
+        if (file != null) OpenVideo(file);
         timer.Tick += (_, _) => Tick();
         timer.Start();
         FormClosed += (_, _) => Stop();
+    }
+
+    void OpenVideo(string path)
+    {
+        var c = new OpenCvSharp.VideoCapture(path);
+        if (!c.IsOpened()) { c.Dispose(); MessageBox.Show("Cannot open video."); return; }
+        Stop(); cap = c; wins.SelectedIndex = -1;
+        double fps = c.Fps; timer.Interval = fps > 1 ? (int)(1000 / fps) : 40;
     }
 
     void Stop() { cap?.Dispose(); cap = null; hwnd = 0; }
@@ -136,7 +141,12 @@ class MainForm : Form
         {
             using var m = new OpenCvSharp.Mat();
             if (!cap.Read(m) || m.Empty()) { cap.PosFrames = 0; return; } // loop
-            src = OpenCvSharp.Extensions.BitmapConverter.ToBitmap(m);
+            using var bgra = new OpenCvSharp.Mat(); // 4 channels keeps stride a multiple of 4, which GDI+ requires
+            OpenCvSharp.Cv2.CvtColor(m, bgra, OpenCvSharp.ColorConversionCodes.BGR2BGRA);
+            src = new Bitmap(bgra.Width, bgra.Height, (int)bgra.Step(), PixelFormat.Format32bppArgb, bgra.Data);
+            using (src) { lcd.Frame?.Dispose(); lcd.Frame = Retro.Filter(src); }
+            lcd.Invalidate();
+            return;
         }
         else if (hwnd != 0 && GetWindowRect(hwnd, out var r) && r.R > r.L && r.B > r.T)
         {
