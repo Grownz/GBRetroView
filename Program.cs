@@ -17,12 +17,13 @@ static class Program
     {
         for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)
         {
-            Debug.Assert(Retro.Shade(0f, x, y) == 0 && Retro.Shade(1f, x, y) == 3);
             if (Retro.Shade(0f, x, y) != 0 || Retro.Shade(1f, x, y) != 3) throw new Exception("shade");
         }
         using var src = new Bitmap(320, 200);
         using var o = Retro.Filter(src);
         if (o.Width != 160 || o.Height != 144) throw new Exception("size");
+        using var wide = Retro.Filter(src, 90);
+        if (wide.Height != 90) throw new Exception("video-only height");
         Console.WriteLine("ok");
     }
 }
@@ -70,14 +71,16 @@ class MainForm : Form
     const float BodyW = 90, BodyH = 148;
     static readonly RectangleF Lens = new(7.5f, 8f, 75f, 57.2f);
     static readonly RectangleF Lcd = new(Lens.X + 15f, Lens.Y + 6f, 47.6f, 43.8f);
+    static readonly Dictionary<Color, SolidBrush> Brushes = new();
+    static SolidBrush Br(Color c) { if (!Brushes.TryGetValue(c, out var b)) Brushes[c] = b = new SolidBrush(c); return b; }
+    static readonly Color LcdOff = Color.FromArgb(0x8d, 0x9b, 0x6e);
     static readonly Color Case = Color.FromArgb(0xc6, 0xc3, 0xbb), Bezel = Color.FromArgb(0x55, 0x56, 0x5f),
         Navy = Color.FromArgb(0x2b, 0x2e, 0x7a), Magenta = Color.FromArgb(0x9c, 0x1f, 0x56),
         Dark = Color.FromArgb(0x2e, 0x2e, 0x34), Groove = Color.FromArgb(0x9a, 0x97, 0x90);
 
-    record Win(IntPtr H, string Title);
-
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
 
     readonly System.Windows.Forms.Timer timer = new() { Interval = 40 };
@@ -114,11 +117,12 @@ class MainForm : Form
         {
             winMenu.DropDownItems.Clear();
             foreach (var p in Process.GetProcesses())
-                if (p.MainWindowHandle != 0 && p.MainWindowTitle != "" && p.Id != Environment.ProcessId)
-                {
-                    var h = p.MainWindowHandle;
-                    winMenu.DropDownItems.Add(p.MainWindowTitle, null, (_, _) => { Stop(); hwnd = h; timer.Interval = 40; });
-                }
+            {
+                var h = p.MainWindowHandle; var t = p.MainWindowTitle;
+                if (h != 0 && t != "" && p.Id != Environment.ProcessId)
+                    winMenu.DropDownItems.Add(t, null, (_, _) => { Stop(); hwnd = h; timer.Interval = 40; });
+                p.Dispose();
+            }
         };
 
         if (file != null) OpenVideo(file);
@@ -283,8 +287,8 @@ class MainForm : Form
     void DrawBody(Graphics g)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias; g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-        using (var p = BodyPath()) { g.FillPath(new SolidBrush(Case), p); g.DrawPath(new Pen(Color.FromArgb(0xa5, 0xa2, 0x9a), sc * .4f), p); }
-        using (var p = RoundRect(Lens.X * sc, Lens.Y * sc, Lens.Width * sc, Lens.Height * sc, 2.55f * sc)) g.FillPath(new SolidBrush(Bezel), p);
+        using (var p = BodyPath()) using (var edge = new Pen(Color.FromArgb(0xa5, 0xa2, 0x9a), sc * .4f)) { g.FillPath(Br(Case), p); g.DrawPath(edge, p); }
+        using (var p = RoundRect(Lens.X * sc, Lens.Y * sc, Lens.Width * sc, Lens.Height * sc, 2.55f * sc)) g.FillPath(Br(Bezel), p);
 
         // Bezel print: heading flanked by rules, battery LED (2.26 mm, 8.3 mm left of / 14.7 mm below the LCD corner).
         var lightGrey = Color.FromArgb(0xb4, 0xb5, 0xc2);
@@ -296,17 +300,17 @@ class MainForm : Form
             g.DrawLine(pen, (Lens.Right - 9.5f) * sc, y, (Lens.Right - 3) * sc, y);
         }
         float lx = Lcd.X - 8.3f - 2.26f / 2, ly = Lcd.Y + 14.7f + 2.26f / 2;
-        g.FillEllipse(new SolidBrush(Color.FromArgb(0xe0, 0x2a, 0x2a)), (lx - 1.13f) * sc, (ly - 1.13f) * sc, 2.26f * sc, 2.26f * sc);
+        g.FillEllipse(Br(Color.FromArgb(0xe0, 0x2a, 0x2a)), (lx - 1.13f) * sc, (ly - 1.13f) * sc, 2.26f * sc, 2.26f * sc);
         Print(g, "BATTERY", lx, ly + 4.5f, 1.5f, lightGrey, FontStyle.Regular);
-        g.FillRectangle(new SolidBrush(Color.FromArgb(0x8d, 0x9b, 0x6e)), LcdPx);
+        g.FillRectangle(Br(LcdOff), LcdPx);
 
         Print(g, "Intendo", 22f, 73.5f, 5.2f, Navy, FontStyle.Bold);
         Print(g, "PLAY MAN", 58f, 73.5f, 6.2f, Navy, FontStyle.Bold | FontStyle.Italic);
 
         // D-pad: recess ring + cross.
         float dx = 23.5f, dy = 100f;
-        g.FillEllipse(new SolidBrush(Groove), (dx - 14.5f) * sc, (dy - 14.5f) * sc, 29 * sc, 29 * sc);
-        g.FillEllipse(new SolidBrush(Case), (dx - 13.2f) * sc, (dy - 13.2f) * sc, 26.4f * sc, 26.4f * sc);
+        g.FillEllipse(Br(Groove), (dx - 14.5f) * sc, (dy - 14.5f) * sc, 29 * sc, 29 * sc);
+        g.FillEllipse(Br(Case), (dx - 13.2f) * sc, (dy - 13.2f) * sc, 26.4f * sc, 26.4f * sc);
         using (var b = new SolidBrush(Dark)) { g.FillRectangle(b, (dx - 4.2f) * sc, (dy - 12) * sc, 8.4f * sc, 24 * sc); g.FillRectangle(b, (dx - 12) * sc, (dy - 4.2f) * sc, 24 * sc, 8.4f * sc); }
 
         // A/B: diagonal recess + magenta buttons.
@@ -314,7 +318,7 @@ class MainForm : Form
         Pill(g, 64, 105, 33, 14.2f, -26.6f, Case);
         foreach (var (x, y, l) in new[] { (57f, 108.5f, "B"), (71f, 101.5f, "A") })
         {
-            g.FillEllipse(new SolidBrush(Magenta), (x - 5.2f) * sc, (y - 5.2f) * sc, 10.4f * sc, 10.4f * sc);
+            g.FillEllipse(Br(Magenta), (x - 5.2f) * sc, (y - 5.2f) * sc, 10.4f * sc, 10.4f * sc);
             Print(g, l, x + 2f, y + 9.5f, 3.4f, Navy, FontStyle.Bold);
         }
 
@@ -338,7 +342,7 @@ class MainForm : Form
     {
         var g = e.Graphics;
         if (!bare) g.DrawImage(fadeDir != 0 ? fadeBmp! : body!, 0, 0);
-        if (bare || fadeDir != 0) g.FillRectangle(new SolidBrush(Color.FromArgb(0x8d, 0x9b, 0x6e)), LcdPx);
+        if (bare || fadeDir != 0) g.FillRectangle(Br(LcdOff), LcdPx);
         if (frame == null) return;
         g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
         g.DrawImage(frame, LcdPx);
@@ -368,21 +372,27 @@ class MainForm : Form
         {
             using var m = new OpenCvSharp.Mat();
             if (!cap.Read(m) || m.Empty()) { cap.PosFrames = 0; return; } // loop
+            // Pre-shrink with area averaging: far cheaper than GDI+ bicubic on 1080p/4K frames.
+            double k = Math.Min(1, Math.Min(320.0 / m.Width, 288.0 / m.Height));
+            if (k < 1) OpenCvSharp.Cv2.Resize(m, m, new OpenCvSharp.Size(Math.Max(1, (int)(m.Width * k)), Math.Max(1, (int)(m.Height * k))), 0, 0, OpenCvSharp.InterpolationFlags.Area);
             using var bgra = new OpenCvSharp.Mat(); // 4 channels keeps stride a multiple of 4, which GDI+ requires
             OpenCvSharp.Cv2.CvtColor(m, bgra, OpenCvSharp.ColorConversionCodes.BGR2BGRA);
             using var src = new Bitmap(bgra.Width, bgra.Height, (int)bgra.Step(), PixelFormat.Format32bppArgb, bgra.Data);
             ShowFrame(src);
         }
-        else if (hwnd != 0 && GetWindowRect(hwnd, out var r) && r.R > r.L && r.B > r.T)
+        else if (hwnd != 0)
         {
+            if (!GetWindowRect(hwnd, out var r)) { hwnd = 0; return; } // window closed: stop capturing
+            if (IsIconic(hwnd) || r.R <= r.L || r.B <= r.T) return;    // minimized: keep the last frame
+            bool ok;
             using var src = new Bitmap(r.R - r.L, r.B - r.T);
             using (var g = Graphics.FromImage(src))
             {
                 var dc = g.GetHdc();
-                PrintWindow(hwnd, dc, 2); // 2 = PW_RENDERFULLCONTENT
+                ok = PrintWindow(hwnd, dc, 2); // 2 = PW_RENDERFULLCONTENT
                 g.ReleaseHdc(dc);
             }
-            ShowFrame(src);
+            if (ok) ShowFrame(src);
         }
     }
 }
