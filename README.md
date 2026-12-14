@@ -2,7 +2,7 @@
 
 <p align="center"><img src="docs/screenshot.png" alt="GBRetroView playing a video on a retro handheld-style screen" width="320"></p>
 
-Plays any local video, or mirrors any window, on a 1989 handheld-style screen: four green shades, a 160-pixel-wide dot matrix with an LCD pixel grid, and audio shaped like the original hardware (4-bit, 8 kHz, tiny speaker).
+Plays any local video, or mirrors any window, on a classic handheld-style screen: four green shades, a 160-pixel-wide dot matrix with an LCD pixel grid, and audio shaped like the original hardware (4-bit, 8 kHz, tiny speaker).
 
 The whole app is a single **~2 MB** exe. It is written in C# with Native AOT and raw Win32 calls: no runtime to install, no third-party packages.
 
@@ -32,7 +32,7 @@ The exe lands in `bin\Release\net9.0\win-x64\publish\`. `GBRetroView.exe --test`
 
 ## Disclaimer
 
-This is a hobby project with a design loosely inspired by classic handheld consoles. It is not affiliated with, endorsed by, or sponsored by Intendo. "retro handheld" and "Intendo" are trademarks of their respective owner, used here only to describe the look being imitated. No console firmware, ROMs or other copyrighted game material is included.
+This is a hobby project with a design loosely inspired by classic handheld consoles. It is not affiliated with, endorsed by, or sponsored by any console manufacturer. All names shown on the case are fictional. No console firmware, ROMs or other copyrighted game material is included.
 
 ## License
 
