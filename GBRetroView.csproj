@@ -15,4 +15,8 @@
     <StripSymbols>true</StripSymbols>
     <EventSourceSupport>false</EventSourceSupport>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.DotNet.ILCompiler" Version="9.0.23" />
+    <PackageReference Include="runtime.win-x64.Microsoft.DotNet.ILCompiler" Version="9.0.23" />
+  </ItemGroup>
 </Project>
