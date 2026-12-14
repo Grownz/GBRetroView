@@ -75,8 +75,8 @@ static unsafe class Art
         Disc(LedX, LedY, 2.26f, 0xFF6A1C1C);
         Print("BATTERY", LedX, LedY + 4.5f, 1.5f, LightGrey, 0);
 
-        Print("Intendo", 22f, 73.5f, 5.2f, Navy, 1);
-        Print("PLAY MAN", 58f, 73.5f, 6.2f, Navy, 3);
+        Print("Intendo", 22f, 73.5f, 6.24f, Navy, 1);
+        Print("PLAY MAN", 58f, 73.5f, 6.46f, Navy, 3);
 
         // Power slider (shown ON, tab at the right end of its slot).
         FillRR(Switch.X, Switch.Y, Switch.W, Switch.H, 1.2f, Dark);
